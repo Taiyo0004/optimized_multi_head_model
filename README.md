@@ -1,275 +1,163 @@
-<div align="left">   
+# Optimized Multi-Head Road Perception Model (Lanedet / A-YOLOM)
 
+A real-time, single-pass **multi-task computer vision architecture** built in PyTorch on top of [A-YOLOM](https://ieeexplore.ieee.org/document/10509552) and [Ultralytics YOLOv8](https://github.com/ultralytics/ultralytics). Instead of running separate neural networks for object detection and lane detection, this model shares a single convolutional backbone and branches into two specialized necks and task heads to jointly predict:
 
-## You Only Look at Once for Real-time and Generic Multi-Task
-This repository(Yolov8 multi-task) is the official PyTorch implementation of the paper "You Only Look at Once for Real-time and Generic Multi-Task".  
-
-> [**You Only Look at Once for Real-time and Generic Multi-Task**](https://ieeexplore.ieee.org/document/10509552)
->
-> by [Jiayuan Wang](https://scholar.google.ca/citations?user=1z6x5_UAAAAJ&hl=zh-CN&oi=ao), [Q. M. Jonathan Wu](https://scholar.google.com/citations?user=BJSAsE8AAAAJ&hl=zh-CN)<sup> :email:</sup> and [Ning Zhang](https://scholar.google.ca/citations?hl=zh-CN&user=ZcYihtoAAAAJ)
->
->  (<sup>:email:</sup>) corresponding author.
->
-> *[IEEE Transactions on Vehicular Technology](https://ieeexplore.ieee.org/document/10509552)*
+1. **17-Class Road Object Detection** — bounding boxes for speed limit signs (`speed_10`–`speed_80`), traffic lights (`red`, `amber`, `green`), vehicles (`car`, `two_wheeler`, `bicycle`), pedestrians, and road hazards (`cone`, `cow`, `steel_barricade`, `speed_breaker`, `cardboard_box`).
+2. **3-Class Lane Line Segmentation** — dense per-pixel classification distinguishing `background` (0), `lane_solid` (1), and `lane_dashed` (2), followed by geometric curve fitting into polynomial lane coordinates.
 
 ---
 
-### The Illustration of A-YOLOM
+## Architecture Overview
 
-![YOLOv8-multi-task](pictures/constructure.jpg)
+The model (`ultralytics/models/v8/yolov8-lanedet-s.yaml`, scale `s`) uses a **Shared Encoder → Dual Task-Specific Necks → Multi-Head Decoder** design. Compared to the original 3-task A-YOLOM(s), the redundant drivable-area neck and head (12 layers) are pruned while keeping layers `0–33` structurally identical so pretrained backbone and neck weights transfer directly.
 
-### Contributions
+```mermaid
+flowchart TD
+    IN["Input Image (3 x H x W)"] --> B0
 
-* We have developed a lightweight model capable of integrating three tasks into a single unified model. This is particularly beneficial for multi-task that demand real-time processing.
-* We have designed a novel Adaptive Concatenate Module specifically for the neck region of segmentation architectures. This module can adaptively concatenate features without manual design, further enhancing the model's generality.
-* We designed a lightweight, simple, and generic segmentation head. We have a unified loss function for the same type of task head, meaning we don't need to custom design for specific tasks. It is only built by a series of convolutional layers.
-* Extensive experiments are conducted based on publicly accessible autonomous driving datasets, which demonstrate that our model can outperform existing works, particularly in terms of inference time and visualization. Moreover, we further conducted experiments using real road datasets, which also demonstrate that our model significantly outperformed the state-of-the-art approaches.
+    subgraph BACKBONE ["Shared Backbone (Layers 0-9)"]
+        B0["L0: Conv P1/2 (stride 2)"] --> B1["L1-2: Conv + C2f P2/4"]
+        B1 --> B2["L3-4: Conv + C2f P3/8"]
+        B2 --> B3["L5-6: Conv + C2f P4/16"]
+        B3 --> B4["L7-8: Conv + C2f P5/32"]
+        B4 --> B5["L9: SPPF (Multi-scale Context)"]
+    end
 
-### Results
+    subgraph DET_NECK ["Detection Neck: FPN + PAN (Layers 10-21)"]
+        D1["L10-12: Upsample + Concat(P4) + C2f"]
+        D2["L13-15: Upsample + Concat(P3) + C2f (P3/8)"]
+        D3["L16-18: Downsample + Concat(L12) + C2f (P4/16)"]
+        D4["L19-21: Downsample + Concat(L9) + C2f (P5/32)"]
+        D1 --> D2 --> D3 --> D4
+    end
 
-#### Parameters and speed
-| Model          | Parameters  | FPS (bs=1) | FPS (bs=32) |
-|----------------|-------------|------------|-------------|
-| YOLOP          | 7.9M        | 26.0       | 134.8       |
-| HybridNet      | 12.83M      | 11.7       | 26.9        |
-| YOLOv8n(det)   | 3.16M       | 102        | 802.9       |
-| YOLOv8n(seg)   | 3.26M       | 82.55      | 610.49      |
-| A-YOLOM(n)     | 4.43M       | 39.9       | 172.2       |
-| A-YOLOM(s)     | 13.61M      | 39.7       | 96.2        |
+    subgraph LANE_NECK ["Lane Segmentation Neck: Adaptive FPN (Layers 22-33)"]
+        L1["L22-24: Upsample + Concat_dropout(P4) + C2f"]
+        L2["L25-27: Upsample + Concat_dropout(P3) + C2f"]
+        L3["L28-30: Upsample + Concat_dropout(P2) + C2f"]
+        L4["L31-33: Upsample + Concat_dropout(P1) + C2f"]
+        L1 --> L2 --> L3 --> L4
+    end
 
+    B5 --> D1
+    B3 -.-> D1
+    B2 -.-> D2
 
-#### Traffic Object Detection Result
+    B5 --> L1
+    B3 -.-> L1
+    B2 -.-> L2
+    B1 -.-> L3
+    B0 -.-> L4
 
-| Model       | Recall (%) | mAP50 (%) |
-|-------------|------------|------------|
-| MultiNet    | 81.3       | 60.2       |
-| DLT-Net     | **89.4**   | 68.4       |
-| Faster R-CNN| 81.2       | 64.9       |
-| YOLOv5s     | 86.8       | 77.2       |
-| YOLOv8n(det)| 82.2       | 75.1       |
-| YOLOP       | 88.6       | 76.5       |
-| A-YOLOM(n)  | 85.3       | 78.0       |
-| A-YOLOM(s)  | 86.9       | **81.1**   |
+    D2 --> H_DET
+    D3 --> H_DET
+    D4 --> H_DET
+    H_DET["L34: Detect Head (Anchor-Free, 17 Classes)"]
 
-#### Drivable Area Segmentation Result
+    L4 --> H_LANE["L35: Lightweight Segment Head (3 Channels: BG / Solid / Dashed)"]
+    H_LANE --> POST["Row-Scan Lane Extraction + Quadratic Fit (x = ay^2 + by + c)"]
+```
 
-| Model          | mIoU (%) |
-|----------------|----------|
-| MultiNet       | 71.6     |
-| DLT-Net        | 72.1     |
-| PSPNet         | 89.6     |
-| YOLOv8n(seg)   | 78.1     |
-| YOLOP          | **91.6** |
-| A-YOLOM(n)     | 90.5     |
-| A-YOLOM(s)     | 91.0     |
+*(Reference illustration of the upstream A-YOLOM multi-task architecture:)*
 
-
-#### Lane Detection Result:
-
-| Model          | Accuracy (%) | IoU (%) |
-|----------------|--------------|---------|
-| Enet           | N/A          | 14.64   |
-| SCNN           | N/A          | 15.84   |
-| ENet-SAD       | N/A          | 16.02   |
-| YOLOv8n(seg)   | 80.5         | 22.9    |
-| YOLOP          | 84.8         | 26.5    |
-| A-YOLOM(n)     | 81.3         | 28.2    |
-| A-YOLOM(s)     | **84.9**     | **28.8** |
-
-
-#### Ablation Studies 1: Adaptive concatenation module:
-
-| Training method | Recall (%) | mAP50 (%) | mIoU (%) | Accuracy (%) | IoU (%) |
-|-----------------|------------|-----------|----------|--------------|---------|
-| YOLOM(n)        | 85.2       | 77.7      | 90.6     | 80.8         | 26.7    |
-| A-YOLOM(n)      | 85.3       | 78        | 90.5     | 81.3         | 28.2    |
-| YOLOM(s)        | 86.9       | 81.1      | 90.9     | 83.9         | 28.2    |
-| A-YOLOM(s)      | 86.9       | 81.1      | 91       | 84.9         | 28.8    |
-
-
-#### Ablation Studies 2: Results of different Multi-task model and segmentation structure:
-
-| Model          | Parameters | mIoU (%) | Accuracy (%) | IoU (%) |
-|----------------|------------|----------|--------------|---------|
-| YOLOv8(segda)  | 1004275    | 78.1     | -            | -       |
-| YOLOv8(segll)  | 1004275    | -        | 80.5         | 22.9    |
-| YOLOv8(multi)  | 2008550    | 84.2     | 81.7         | 24.3    |
-| YOLOM(n)       | 15880      | 90.6     | 80.8         | 26.7    |
-
-YOLOv8(multi) and YOLOM(n) only display two segmentation head parameters in total. They indeed have three heads, we ignore the detection head parameters because this is an ablation study for segmentation structure.
-
-  
-**Notes**: 
-
-- The works we has use for reference including `Multinet`  ([paper](https://arxiv.org/pdf/1612.07695.pdf?utm_campaign=affiliate-ir-Optimise%20media%28%20South%20East%20Asia%29%20Pte.%20ltd._156_-99_national_R_all_ACQ_cpa_en&utm_content=&utm_source=%20388939),[code](https://github.com/MarvinTeichmann/MultiNet)）,`DLT-Net`   ([paper](https://ieeexplore.ieee.org/abstract/document/8937825)）,`Faster R-CNN`  ([paper](https://proceedings.neurips.cc/paper/2015/file/14bfa6bb14875e45bba028a21ed38046-Paper.pdf),[code](https://github.com/ShaoqingRen/faster_rcnn)）,`YOLOv5s`（[code](https://github.com/ultralytics/yolov5))  ,`PSPNet`([paper](https://openaccess.thecvf.com/content_cvpr_2017/papers/Zhao_Pyramid_Scene_Parsing_CVPR_2017_paper.pdf),[code](https://github.com/hszhao/PSPNet)) ,`ENet`([paper](https://arxiv.org/pdf/1606.02147.pdf),[code](https://github.com/osmr/imgclsmob))    `SCNN`([paper](https://www.aaai.org/ocs/index.php/AAAI/AAAI18/paper/download/16802/16322),[code](https://github.com/XingangPan/SCNN))    `SAD-ENet`([paper](https://openaccess.thecvf.com/content_ICCV_2019/papers/Hou_Learning_Lightweight_Lane_Detection_CNNs_by_Self_Attention_Distillation_ICCV_2019_paper.pdf),[code](https://github.com/cardwing/Codes-for-Lane-Detection)), `YOLOP`([paper](https://link.springer.com/article/10.1007/s11633-022-1339-y),[code](https://github.com/hustvl/YOLOP)), `HybridNets`([paper](https://arxiv.org/abs/2203.09035),[code](https://github.com/datvuthanh/HybridNets)), `YOLOv8`([code](https://github.com/ultralytics/ultralytics)). Thanks for their wonderful works.
-
-### Recommendation:
-- If you seek higher performance and can tolerate reduced speed and increased model complexity, we recommend our latest model, [RMT-PPAD](https://github.com/JiayuanWang-JW/RMT-PPAD). It is built on RT-DETR to implement multi-task learning and still achieves real-time performance on an RTX 4090 GPU.
----
-
-### Visualization
-
-#### Real Road
-
-![Real Rold](pictures/real-road.png)
+![A-YOLOM Multi-Task Structure](pictures/constructure.jpg)
 
 ---
 
+## Core Architectural Components
 
-### Requirement
+### 1. Shared Backbone (`Layers 0–9`)
+A standard YOLOv8 CSPDarknet-style convolutional encoder using `Conv` (Conv2d + BatchNorm + SiLU), `C2f` (cross-stage partial bottleneck blocks with rich gradient flow), and `SPPF` (Spatial Pyramid Pooling - Fast).
+- Progressively downsamples the input image across 5 spatial scales: **P1/2**, **P2/4**, **P3/8**, **P4/16**, and **P5/32**.
+- Computing these features once and sharing them across both tasks is what enables real-time inference compared to running two independent models.
 
-This codebase has been developed with [**Python==3.7.16**](https://www.python.org/) with [**PyTorch==1.13.1**](https://pytorch.org/get-started/locally/).
+### 2. Detection Neck & Decoupled Head (`Layers 10–21` → `Layer 34`)
+- **Neck (FPN + PAN):** Combines top-down upsampling (passing high-level semantics from `P5 → P4 → P3`) with bottom-up downsampling (passing localization detail from `P3 → P4 → P5`) using standard channel concatenation (`Concat`).
+- **Head (`Detect` in `ultralytics/nn/modules/head.py`):** An anchor-free, decoupled detection head operating at three scales (`P3`, `P4`, `P5`) to detect small (distant signs/lights), medium, and large (nearby vehicles) objects. Each scale has two separate branches:
+  - **Box regression branch (`cv2`):** predicts bounding box distributions using Distribution Focal Loss (`DFL`, `reg_max = 16`).
+  - **Classification branch (`cv3`):** predicts per-class scores for the **17 detection classes**.
 
-You can use a 1080Ti GPU with 16 batch sizes. That will be fine. Only need more time to train. We recommend using a 4090 or more powerful GPU, which will be fast. 
+### 3. Lane Segmentation Neck & Adaptive Concatenation (`Layers 22–33`)
+Unlike object detection (which stops at stride 8 / `P3`), thin lane markings require high spatial resolution.
+- **Full-Resolution Recovery:** Starts from `L9 (SPPF)` and upsamples four times all the way back to **P1/2** (`P4 → P3 → P2 → P1`), fusing shallow, edge-rich backbone features at every stage.
+- **Adaptive Concatenation (`Concat_dropout` in `ultralytics/nn/modules/conv.py`):** Instead of raw concatenation, each skip connection concatenates the upsampled tensor with the backbone feature map and compresses the channels back via a `1×1` convolution (`Conv2d(sum(ch), ch[0], kernel_size=1)`), keeping the segmentation neck lightweight. *(Note: the learnable gate `sigmoid(weight) > 0.5` is non-differentiable and stays active during training, effectively functioning as a channel-compressed fusion block.)*
+- Layer 24 (`40×40` at 640 input) is also designated as the planned hook point for adding global self-attention in future iterations.
 
-We strongly recommend you create a pure environment and follow our instructions to build yours. Otherwise, you may encounter some issues because the YOLOv8 has many mechanisms to detect your environment package automatically. Then it will change some variable values to further affect the code running. 
+### 4. Lightweight 3-Class Lane Segmentation Head (`Layer 35`)
+Defined in `Segment` (`ultralytics/nn/modules/head.py`):
+- Replaces YOLOv8's heavy prototype-based instance segmentation head with a compact 4-layer convolutional decoder:
+  `Conv(3×3, 32)` → `ConvTranspose2d(2× upsample, 16)` → `Conv(3×3, 8)` → `Conv(1×1, 3)`.
+- Outputs a full-resolution `(B, 3, H, W)` logit tensor representing **background (0)**, **solid lane (1)**, and **dashed lane (2)**.
+- **Warm-Start Initialization:** When transferring from pretrained binary A-YOLOM weights (2 channels: background, line), the final layer is initialized by copying the pretrained `line` weights into both the `solid` and `dashed` channels so the model starts with strong lane localization and only needs to specialize solid vs. dashed appearance.
 
-```setup
-cd YOLOv8-multi-task
+### 5. Multi-Task Execution & Loss Function
+- **Forward Pass (`MultiModel` in `ultralytics/nn/tasks.py`):** Executes the sequential layer list and collects outputs from every `Detect` and `Segment` module into a list `[det_out, lane_out]`.
+- **Joint Training Objective (`ultralytics/yolo/v8/DecSeg/train.py`):**
+  - **Detection Loss:** $\mathcal{L}_{\text{det}} = \lambda_{\text{box}}\mathcal{L}_{\text{CIoU}} + \lambda_{\text{cls}}\mathcal{L}_{\text{BCE}} + \lambda_{\text{dfl}}\mathcal{L}_{\text{DFL}}$ with Task-Aligned Assigner (`TAL`).
+  - **Multi-Class Lane Loss (`SegLoss.multiclass`):** Combines class-weighted Cross-Entropy (up-weighting rare lane pixels by `seg_line_w = 5.0` vs. background) and multi-class Dice loss averaged over foreground lane classes (`solid`, `dashed`):
+    $$\mathcal{L}_{\text{lane}} = \lambda_{\text{dice}}\mathcal{L}_{\text{Dice}} + \lambda_{\text{ce}}\mathcal{L}_{\text{WCE}}$$
+  - **Total Loss:** $\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{det}} + \lambda_{\text{lane}} \cdot \mathcal{L}_{\text{lane}}$
+  - Horizontal flip augmentation (`fliplr`) is disabled (`0.0`) so speed-limit sign digits are never mirrored.
+
+### 6. Lane Mask-to-Curve Post-Processing (`tools/run_lanedet.py`)
+After inference produces the `(H, W)` lane class mask, `extract_lanes()` converts pixel masks into structured lane geometry:
+- Scans image rows bottom-to-top every `step` pixels, finding horizontal runs of `solid` or `dashed` pixels.
+- Chains run centers across rows by nearest-x continuity (bridging dash gaps up to `max_gap`).
+- Fits a quadratic polynomial $x = a y^2 + b y + c$ to each lane track and optionally exports bounding boxes and lane coordinates as JSONL.
+
+---
+
+## Key Repository Files
+
+| Path | Role in the Architecture |
+|---|---|
+| `ultralytics/models/v8/yolov8-lanedet-s.yaml` | Full 36-layer architecture definition (backbone, detection neck, lane neck, both heads) |
+| `ultralytics/datasets/lanedet.yaml` | 2-task dataset schema (17 detection classes + 2 foreground lane classes with ID mapping) |
+| `ultralytics/nn/tasks.py` | `MultiModel` & `parse_model` — builds the graph from YAML and returns multi-head outputs |
+| `ultralytics/nn/modules/head.py` | `Detect` (anchor-free box + class head) and `Segment` (lightweight conv segmentation head) |
+| `ultralytics/nn/modules/conv.py` | `Concat_dropout` adaptive concatenation module used in the lane neck |
+| `ultralytics/yolo/v8/DecSeg/train.py` | `DetectionSegmentationTrainer`, detection `Loss`, and multi-class `SegLoss` |
+| `ultralytics/yolo/v8/DecSeg/val.py` | Multi-task validation (mAP for detection; IoU, mIoU, per-class solid/dashed IoU for lanes) |
+| `tools/run_lanedet.py` | End-to-end inference + row-scan lane curve extraction |
+| `STEP6_CHANGES.md`, `STEP7_CHANGES.md` | Engineering notes documenting the pruning to 2 tasks and upgrade to 3-class lane segmentation |
+
+---
+
+## Upstream A-YOLOM Benchmarks (BDD100K Reference)
+
+Baseline performance of the upstream A-YOLOM architecture on BDD100K (3-task configuration):
+
+| Model | Parameters | FPS (bs=1) | FPS (bs=32) | Det mAP50 (%) | Drivable mIoU (%) | Lane IoU (%) |
+|---|---:|---:|---:|---:|---:|---:|
+| YOLOP | 7.90M | 26.0 | 134.8 | 76.5 | **91.6** | 26.5 |
+| HybridNets | 12.83M | 11.7 | 26.9 | — | — | — |
+| A-YOLOM(n) | 4.43M | **39.9** | **172.2** | 78.0 | 90.5 | 28.2 |
+| A-YOLOM(s) | 13.61M | 39.7 | 96.2 | **81.1** | 91.0 | **28.8** |
+
+![Real Road Visualization](pictures/real-road.png)
+
+---
+
+## Quick Start
+
+For full environment setup, dataset conversion, and training instructions, see [`Lanedet (A-YOLOM) – Installation & Running Guide.pdf`](Lanedet%20(A-YOLOM)%20%E2%80%93%20Installation%20%26%20Running%20Guide.pdf).
+
+```bash
+# Install in editable mode
 pip install -e .
+
+# Run inference on an image, folder, video, or webcam (0)
+python tools/run_lanedet.py --source test_images/ --json
+
+# Trace tensor shapes through every layer of the architecture
+python tools/step3_trace.py --weights weights/lanedet_s_init.pt
 ```
 
-### Data preparation and Pre-trained model
+---
 
-#### Download
+## Credits & Citation
 
-- Download the images from [images](https://bdd-data.berkeley.edu/).
-
-- Pre-trained model: [A-YOLOM](https://uwin365-my.sharepoint.com/:f:/g/personal/wang621_uwindsor_ca/IgCFLCKBYHBIQYJzuJE4w0BuAVFEhzBVxuGpovao701E6Hw?e=zE52Do) # which include two version, scale "n" and "s".
-  
-- Download the annotations of detection from [detection-object](https://uwin365-my.sharepoint.com/:u:/g/personal/wang621_uwindsor_ca/IQDhzhS6Um6dRKTdxQNU_e8QAW41RKHmHnyPCsdLionkesc?e=WYjCfn). 
-- Download the annotations of drivable area segmentation from [seg-drivable-10](https://uwin365-my.sharepoint.com/:u:/g/personal/wang621_uwindsor_ca/IQCaMJaQO7CmQLl2aaYQ70wQASLwDmevee2k2KZQWBhS6Xk?e=hM72fG). 
-- Download the annotations of lane line segmentation from [seg-lane-11](https://uwin365-my.sharepoint.com/:u:/g/personal/wang621_uwindsor_ca/IQCLuAuYfao2TYNh5DZMPZ09ASJkTvR505dq6MxRYQ-84_k?e=HTHI1p). 
-
-We recommend the dataset directory structure to be the following:
-
-```
-# The id represent the correspondence relation
-├─dataset root
-│ ├─images
-│ │ ├─train2017
-│ │ ├─val2017
-│ ├─detection-object
-│ │ ├─labels
-│ │ │ ├─train2017
-│ │ │ ├─val2017
-│ ├─seg-drivable-10
-│ │ ├─labels
-│ │ │ ├─train2017
-│ │ │ ├─val2017
-│ ├─seg-lane-11
-│ │ ├─labels
-│ │ │ ├─train2017
-│ │ │ ├─val2017
-```
-
-Update the your dataset path in the `./ultralytics/datasets/bdd-multi.yaml`.
-
-### Training
-
-You can set the training configuration in the `./ultralytics/yolo/cfg/default.yaml`.
-
-
-```
-python train.py
-```
-You can change the setting in train.py
-
-```python
-# setting
-
-sys.path.insert(0, "/home/jiayuan/ultralytics-main/ultralytics")
-# You should change the path to your local path to "ultralytics" file
-model = YOLO('/home/jiayuan/ultralytics-main/ultralytics/models/v8/yolov8-bdd-v4-one-dropout-individual.yaml', task='multi')
-# You need to change the model path for yours.
-# The model files saved under "./ultralytics/models/v8" 
-model.train(data='/home/jiayuan/ultralytics-main/ultralytics/datasets/bdd-multi-toy.yaml', batch=4, epochs=300, imgsz=(640,640), device=[4], name='v4_640', val=True, task='multi',classes=[2,3,4,9,10,11],combine_class=[2,3,4,9],single_cls=True)
-```
-- data: Please change the "data" path to yours. You can find it under "./ultralytics/datasets"
-
-- device: If you have multi-GPUs, please list your GPU numbers, such as [0,1,2,3,4,5,6,7,8]
-
-- name: Your project name, the result and trained model will save under "./ultralytics/runs/multi/Your Project Name"
-
-- task: If you want to use the Multi-task model, please keep "multi" here
-
-- classes: You can change this to control which classfication in training, 10 and 11 means drivable area and lane line segmentation. You can create or change dataset map under "./ultralytics/datasets/bdd-multi.yaml"
-
-- combine_class: means the model will combine "classes" into one class, such as our project combining the "car", "bus", "truck", and "train" into "vehicle".
-
-- single_cls: This will combine whole detection classes into one class, for example, you have 7 classes in your dataset, and when you use "single_cls", it will automatically combine them into one class. When you set single_cls=False or delete the single_cls from model.train(). Please follow the below Note to change the "tnc" in both dataset.yaml and model.yaml, "nc_list" in dataset.yaml, the output of the detection head as well. 
-
-
-
-
-### Evaluation
-
-You can set the evaluation configuration in the `./ultralytics/yolo/cfg/default.yaml`
-
-
-```
-python val.py
-```
-You can change the setting in val.py
-
-```python
-# setting
-
-sys.path.insert(0, "/home/jiayuan/yolom/ultralytics")
-# The same with train, you should change the path to yours.
-
-model = YOLO('/home/jiayuan/ultralytics-main/ultralytics/runs/best.pt')
-# Please change this path to your well-trained model. You can use our provide the pre-train model or your model under "./ultralytics/runs/multi/Your Project Name/weight/best.pt"
-metrics = model.val(data='/home/jiayuan/ultralytics-main/ultralytics/datasets/bdd-multi.yaml',device=[3],task='multi',name='val',iou=0.6,conf=0.001, imgsz=(640,640),classes=[2,3,4,9,10,11],combine_class=[2,3,4,9],single_cls=True)
-```
-- data: Please change the "data" path to yours. You can find it under "./ultralytics/datasets"
-- device: If you have multi-GPUs, please list your GPU numbers, such as [0,1,2,3,4,5,6,7,8]. We do not recommend you use multi-GPU in val because usually, one GPU is enough.
-- speed: If you want to calculate the FPS, you should set "speed=True". This FPS calculation method reference from `HybridNets`([code](https://github.com/datvuthanh/HybridNets))
-- single_cls: should keep the same bool value with training. 
-
-### Prediction
-
-```
-python predict.py
-```
-You can change the setting in predict.py
-
-```python
-# setting 
-
-sys.path.insert(0, "/home/jiayuan/ultralytics-main/ultralytics")
-number = 3 #input how many tasks in your work, if you have 1 detection and 3 segmentation tasks, here should be 4.
-model = YOLO('/home/jiayuan/ultralytics-main/ultralytics/runs/best.pt')  
-model.predict(source='/data/jiayuan/dash_camara_dataset/daytime', imgsz=(384,672), device=[3],name='v4_daytime', save=True, conf=0.25, iou=0.45, show_labels=False)
-# The predict results will save under "runs" folder
-```
-
-PS: If you want to use our provided pre-trained model, please make sure that your input images are (720,1280) size and keep "imgsz=(384,672)" to achieve the best performance, you can change the "imgsz" value, but the results maybe different because he is different from the training size.
-
-- source: Your input or want to predict images folder.
-- show_labels=False: close the display of the labels. Please keep in mind, when you use a pre-trained model with "single cell=True", labels will default to display the first class name instead.
-- boxes=False: close the bos for segmentation tasks.
-
-
-
-
-
-### Note
-- This code is easy to extend the tasks to any multi-segmentation and detection tasks, only need to modify the model yaml and dataset yaml file information and create your dataset follows our labels format, please keep in mind, you should keep "det" in your detection tasks name and "seg" in your segmentation tasks name. Then the code will be working. No need to modify the basic code, We have done the necessary work in the basic code.
-
-- Please keep in mind, when you change the detection task number of classes, please change the "tnc" in dataset.yaml and modle.yaml. "tcn" means the total number of classes, including detection and segmentation. Such as you have 7 classes for detection, 1 segmentation and another 1 segmentation. "tnc" should be set to 9.
-
-  - "nc_list" also needs to update, it should match your "labels_list" order. Such as detection-object, seg-drivable, seg-lane in your "labels_list". Then "nc_list" should be [7,1,1]. That means you have 7 classes in detection-object, 1 class in drivable segmentation, and 1 class in lane segmentation. 
-
-  - You also need to change the detection head output numbers, that in model.yaml, such as "  - [[15, 18, 21], 1, Detect, [int number for detection class]]  # 36 Detect(P3, P4, P5)", please change "int number for detection class" to your number of classes in your detection tasks, follow above examples, here should be 7.
-
-- If you want to change some basic code to implement your idea. Please search the "###### Jiayuan" or "######Jiayuan", We have changed these parts based on `YOLOv8`([code](https://github.com/ultralytics/ultralytics)) to implement multi-task in a single model.
-
-
-
-## Citation
-
-If you find our paper and code useful for your research, please consider giving a star :star:   and citation :pencil: :
+This architecture is adapted from **A-YOLOM** (*You Only Look at Once for Real-Time and Generic Multi-Task*, IEEE TVT 2024) and built on **Ultralytics YOLOv8**.
 
 ```BibTeX
 @ARTICLE{wang2024you,
@@ -279,5 +167,6 @@ If you find our paper and code useful for your research, please consider giving 
   year={2024},
   pages={1-13},
   keywords={Multi-task learning;panoptic driving perception;object detection;drivable area segmentation;lane line segmentation},
-  doi={10.1109/TVT.2024.3394350}}
+  doi={10.1109/TVT.2024.3394350}
+}
 ```
